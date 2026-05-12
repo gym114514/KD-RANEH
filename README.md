@@ -217,38 +217,18 @@ data:
 
 ## 实验结果
 
-| 数据集 | MAP | Precision@10 | Recall@10 |
-|--------|-----|--------------|-----------|
-| NUS-WIDE | ~0.68 | ~0.72 | ~0.45 |
-| MIRFlickr-25K | ~0.76 | ~0.78 | ~0.52 |
-| MS COCO | ~0.74 | ~0.76 | ~0.48 |
+
 
 ---
 
 ## 消融实验
 
-| 变体 | 去除的模块 | 性能变化 |
-|------|-----------|---------|
-| KD-RANEH Full | - | 基准 |
-| w/o Distill | 知识蒸馏 | -6% |
-| w/o Semantic | 语义保持 | -5% |
-| w/o Contrast | 对比学习 | -4% |
-| w/o FastKAN | FastKAN | -3% |
+
 
 ---
 
 ## 引用
 
-如果您使用了本项目的代码，请引用以下论文：
-
-```bibtex
-@article{kdraneh2025,
-  title={KD-RANEH: Knowledge Distillation enhanced Radial Adaptive Node Embedding Hashing},
-  author={KD-RANEH Research Team},
-  journal={arXiv preprint},
-  year={2025}
-}
-```
 
 ---
 
