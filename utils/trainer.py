@@ -14,6 +14,7 @@ from tqdm import tqdm
 import os
 import json
 from datetime import datetime
+from utils.benchmark_metrics import compute_hash_retrieval_metrics
 
 
 class MetricsTracker:
@@ -77,7 +78,9 @@ class KD_RANEHTrainer:
         log_dir: str = "./logs",
         save_dir: str = "./checkpoints",
         use_amp: bool = False,
-        grad_accum_steps: int = 1
+        grad_accum_steps: int = 1,
+        eval_backend: str = "benchmark",
+        eval_k_values: Optional[list] = None,
     ):
         """
         初始化训练器
@@ -124,6 +127,8 @@ class KD_RANEHTrainer:
         self.grad_accum_steps = max(1, int(grad_accum_steps))
         self.use_amp = bool(use_amp) and self.device.type == 'cuda'
         self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp)
+        self.eval_backend = str(eval_backend).lower()
+        self.eval_k_values = [5, 10, 20] if eval_k_values is None else [int(k) for k in eval_k_values]
 
     @staticmethod
     def _extract_labels(batch: Dict[str, torch.Tensor], device: torch.device) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
@@ -337,8 +342,8 @@ class KD_RANEHTrainer:
             student_output = self.student(
                 student_image_input,
                 student_text_input,
-                labels,
-                labels
+                None,
+                None
             )
 
             # 收集预测和标签
@@ -382,53 +387,28 @@ class KD_RANEHTrainer:
             检索指标
         """
         metrics = {}
+        if self.eval_backend == 'benchmark':
+            return compute_hash_retrieval_metrics(
+                image_hash=image_hash,
+                text_hash=text_hash,
+                image_labels=image_labels,
+                text_labels=text_labels,
+                k_values=self.eval_k_values,
+            )
 
-        # 无标签时退化为“配对检索”评估：正确文本/图像就是同 batch 位置的样本。
-        if image_labels is None or text_labels is None or image_labels.numel() == 0 or text_labels.numel() == 0:
-            return self._compute_pair_retrieval_metrics(image_hash, text_hash)
-
-        # 归一化哈希码
-        image_hash = image_hash.float()
-        text_hash = text_hash.float()
-
-        # 计算汉明距离
-        # image->text: rows = images (queries), cols = texts (candidates)
-        hamming_i2t = self._compute_hamming_distance(image_hash, text_hash)
-        # text->image: rows = texts (queries), cols = images (candidates)
-        hamming_t2i = self._compute_hamming_distance(text_hash, image_hash)
-
-        # 计算 MAP
-        map_i2t = self._compute_map(hamming_i2t, image_labels, text_labels)
-        map_t2i = self._compute_map(hamming_t2i, text_labels, image_labels)
-
-        metrics['map_i2t'] = map_i2t
-        metrics['map_t2i'] = map_t2i
-        # 兼容旧键，使用两方向平均值作为总体 map
-        metrics['map'] = float((map_i2t + map_t2i) / 2.0)
-
-        # 计算 Top-K 精度与召回（两个方向），并同时填充兼容键（平均）
-        for k in [5, 10, 20]:
-            p_i2t = self._compute_precision_at_k(hamming_i2t, image_labels, text_labels, k)
-            r_i2t = self._compute_recall_at_k(hamming_i2t, image_labels, text_labels, k)
-
-            p_t2i = self._compute_precision_at_k(hamming_t2i, text_labels, image_labels, k)
-            r_t2i = self._compute_recall_at_k(hamming_t2i, text_labels, image_labels, k)
-
-            metrics[f'precision_i2t@{k}'] = p_i2t
-            metrics[f'recall_i2t@{k}'] = r_i2t
-            metrics[f'precision_t2i@{k}'] = p_t2i
-            metrics[f'recall_t2i@{k}'] = r_t2i
-
-            # 兼容旧键：存储两方向的平均值
-            metrics[f'precision@{k}'] = float((p_i2t + p_t2i) / 2.0)
-            metrics[f'recall@{k}'] = float((r_i2t + r_t2i) / 2.0)
-
-        return metrics
+        # Fallback to benchmark backend if unknown value is provided.
+        return compute_hash_retrieval_metrics(
+            image_hash=image_hash,
+            text_hash=text_hash,
+            image_labels=image_labels,
+            text_labels=text_labels,
+            k_values=self.eval_k_values,
+        )
 
     def _compute_pair_retrieval_metrics(self, image_hash: torch.Tensor, text_hash: torch.Tensor) -> Dict[str, float]:
         metrics: Dict[str, float] = {}
-        image_hash = image_hash.float()
-        text_hash = text_hash.float()
+        image_hash = self._to_binary_hash(image_hash)
+        text_hash = self._to_binary_hash(text_hash)
         hamming_i2t = self._compute_hamming_distance(image_hash, text_hash)
         hamming_t2i = self._compute_hamming_distance(text_hash, image_hash)
         num_queries = hamming_i2t.shape[0]
@@ -440,22 +420,31 @@ class KD_RANEHTrainer:
             hits = (ranked == targets.unsqueeze(1)).any(dim=1).float()
             return float(hits.mean().item())
 
-        map_i2t = pair_hit_at_k(hamming_i2t, 1)
-        map_t2i = pair_hit_at_k(hamming_t2i, 1)
-        metrics['map_i2t'] = map_i2t
-        metrics['map_t2i'] = map_t2i
-        metrics['map'] = float((map_i2t + map_t2i) / 2.0)
+        # 无标签情况下，标准 MAP 不可定义。
+        metrics['map_i2t'] = float('nan')
+        metrics['map_t2i'] = float('nan')
+        metrics['map'] = float('nan')
         for k in [5, 10, 20]:
             hit_i2t = pair_hit_at_k(hamming_i2t, k)
             hit_t2i = pair_hit_at_k(hamming_t2i, k)
-            metrics[f'precision_i2t@{k}'] = hit_i2t
-            metrics[f'recall_i2t@{k}'] = hit_i2t
-            metrics[f'precision_t2i@{k}'] = hit_t2i
-            metrics[f'recall_t2i@{k}'] = hit_t2i
-            metrics[f'precision@{k}'] = float((hit_i2t + hit_t2i) / 2.0)
-            metrics[f'recall@{k}'] = float((hit_i2t + hit_t2i) / 2.0)
+            # 保留配对命中率做无标签诊断，不等同于标准 Precision/Recall。
+            metrics[f'pair_hit_i2t@{k}'] = hit_i2t
+            metrics[f'pair_hit_t2i@{k}'] = hit_t2i
+            metrics[f'pair_hit@{k}'] = float((hit_i2t + hit_t2i) / 2.0)
+
+            metrics[f'precision_i2t@{k}'] = float('nan')
+            metrics[f'recall_i2t@{k}'] = float('nan')
+            metrics[f'precision_t2i@{k}'] = float('nan')
+            metrics[f'recall_t2i@{k}'] = float('nan')
+            metrics[f'precision@{k}'] = float('nan')
+            metrics[f'recall@{k}'] = float('nan')
 
         return metrics
+
+    def _to_binary_hash(self, hash_codes: torch.Tensor) -> torch.Tensor:
+        """Convert hash codes to strict {-1, +1} binary form for standard Hamming evaluation."""
+        hash_codes = hash_codes.float()
+        return torch.where(hash_codes >= 0, torch.ones_like(hash_codes), -torch.ones_like(hash_codes))
 
     def _compute_hamming_distance(
         self,
@@ -464,9 +453,10 @@ class KD_RANEHTrainer:
     ) -> torch.Tensor:
         """计算汉明距离矩阵"""
         # 返回形状 (num_queries, num_candidates)
-        # 通过逐位不等计算汉明距离，支持 二值 {-1,1} 或 {0,1} 表示
-        diff = hash1.unsqueeze(1) - hash2.unsqueeze(0)
-        return (diff != 0).float().sum(dim=-1)
+        # 对严格二值码 {-1, +1} 使用标准公式：d_H = 0.5 * (q - b1·b2)
+        bit_dim = hash1.shape[-1]
+        dot = torch.matmul(hash1, hash2.t())
+        return 0.5 * (bit_dim - dot)
 
     def _compute_map(
         self,

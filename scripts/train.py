@@ -469,6 +469,11 @@ def main():
     print(f"Val samples: {len(val_loader.dataset)}")
 
     # 创建训练器
+    eval_backend = _get_nested(config, 'evaluation', 'backend', default='benchmark')
+    eval_k_values = _get_nested(config, 'evaluation', 'k_values', default=[5, 10, 20])
+    print(f"Eval backend: {eval_backend}")
+    print(f"Eval K values: {eval_k_values}")
+
     trainer = KD_RANEHTrainer(
         teacher_model=teacher,
         student_model=student,
@@ -478,7 +483,9 @@ def main():
         log_dir=args.log_dir,
         save_dir=args.save_dir,
         use_amp=args.amp,
-        grad_accum_steps=args.grad_accum_steps
+        grad_accum_steps=args.grad_accum_steps,
+        eval_backend=eval_backend,
+        eval_k_values=eval_k_values,
     )
 
     # 优化器配置

@@ -386,6 +386,54 @@ KD-RANEH的训练过程包含以下主要步骤：
 
 **推理阶段**：给定查询样本，使用训练好的学生网络提取特征并生成二进制哈希码。检索时通过计算查询哈希码与数据库哈希码之间的汉明距离进行排序，返回Top-K结果。
 
+### 3.6 标准评测协议（Benchmark-Aligned Protocol）
+
+为保证与主流跨模态哈希工作可比，本文严格采用 benchmark 风格评测流程。
+
+1. **双向检索**：同时报告 image-to-text（i2t）和 text-to-image（t2i）两个方向。
+2. **评测前向规则**：评测阶段不将标签输入模型前向过程，避免标签泄漏。
+3. **二值化规则**：评测前将哈希输出统一离散为严格二值码 $\{-1,+1\}$。
+4. **汉明距离定义**：采用标准公式
+
+$$
+d_H(\mathbf{b}_q,\mathbf{b}_r)=\frac{1}{2}\left(Q-\mathbf{b}_q^\top\mathbf{b}_r\right),\quad \mathbf{b}_q,\mathbf{b}_r\in\{-1,+1\}^Q
+$$
+
+其中 $Q$ 为哈希码长度。
+
+5. **相关性定义（多标签）**：若查询样本与候选样本共享至少一个标签，则该候选被视为相关样本。
+6. **指标定义**：报告 MAP、Precision@K、Recall@K，默认 $K\in\{5,10,20\}$，并给出 i2t/t2i 及两方向平均值。
+7. **无标签设置**：无标签数据缺少 relevance labels，标准 MAP/Precision/Recall 不可定义（记为 NaN）；仅报告 `pair_hit@K` 作为诊断项，不与有标签 MAP 直接比较。
+
+### 3.7 结果汇报模板（标准口径）
+
+为避免口径混淆，本文所有表格均按 i2t / t2i / avg 三列报告。
+
+**表A：主结果（有标签标准评测）**
+
+| Dataset | Bits | MAP(i2t) | MAP(t2i) | MAP(avg) | P@10(i2t) | P@10(t2i) | P@10(avg) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| NUS-WIDE | 16 |  |  |  |  |  |  |
+| NUS-WIDE | 32 |  |  |  |  |  |  |
+| MIRFlickr-25K | 16 |  |  |  |  |  |  |
+| MIRFlickr-25K | 32 |  |  |  |  |  |  |
+
+**表B：Top-K 指标（有标签标准评测）**
+
+| Dataset | Bits | K | Precision(i2t) | Precision(t2i) | Precision(avg) | Recall(i2t) | Recall(t2i) | Recall(avg) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| NUS-WIDE | 32 | 5  |  |  |  |  |  |  |
+| NUS-WIDE | 32 | 10 |  |  |  |  |  |  |
+| NUS-WIDE | 32 | 20 |  |  |  |  |  |  |
+
+**表C：无标签诊断（非标准 MAP）**
+
+| Dataset | Bits | pair_hit@5(i2t) | pair_hit@5(t2i) | pair_hit@5(avg) | pair_hit@10(avg) |
+|---|---:|---:|---:|---:|---:|
+| MIRFlickr-25K (unlabeled) | 32 |  |  |  |  |
+
+注：表C仅用于无标签训练诊断，不作为与监督方法的主对比指标。
+
 ---
 
 ## 4. 结论
@@ -443,5 +491,3 @@ KD-RANEH的主要贡献可以总结为以下三点：第一，引入FastKAN编�
 [21] CLIP: Contrastive Language-Image Pre-training - OpenAI - High Reliability - 基础模型来源
 
 ---
-
-*本文由MiniMax Agent撰写。*

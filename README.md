@@ -1,13 +1,3 @@
----
-AIGC:
-    ContentProducer: Minimax Agent AI
-    ContentPropagator: Minimax Agent AI
-    Label: AIGC
-    ProduceID: "00000000000000000000000000000000"
-    PropagateID: "00000000000000000000000000000000"
-    ReservedCode1: 304502206355173a5c4a5f96acac5de95911c70ed1643fd5d4e7223e0180a32d205458c7022100c9e6b922f6b35c3d627fbafe484f8b020d41194c89ecd46ad63008849b0e90bd
-    ReservedCode2: 30450220646cb6f32d72515eb3309d8dcbc8482bb98877b7000bb2fa3d54c26dcb9ad9c70221009592fafd3becb525151040927bb4b174b92d88992652185eb73e6314c0798a5a
----
 
 # KD-RANEH
 
@@ -55,15 +45,18 @@ KD-RANEH/
 ## 安装依赖
 
 ```bash
-# 推荐在 WSL 中使用已创建好的 Python 环境（实测可运行）
-wsl -d Ubuntu -- /home/gym1234567/miniforge3/envs/kd-raneh/bin/python -m pip install -r /mnt/d/KD-RANEH/requirements.txt
+# 1) 创建并激活虚拟环境（Windows PowerShell）
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 
-# 若需要 CLIP 教师模型
-wsl -d Ubuntu -- /home/gym1234567/miniforge3/envs/kd-raneh/bin/python -m pip install git+https://github.com/openai/CLIP.git
+# 2) 安装依赖
+python -m pip install -r requirements.txt
+
+# 3) 若需要 CLIP 教师模型
+python -m pip install git+https://github.com/openai/CLIP.git
 ```
 
-> 说明：在 PowerShell 里直接拼 `eval "$(conda shell.bash hook)"` 容易触发转义问题。
-> 本项目建议直接调用解释器绝对路径（上面的方式），更稳定。
+> 说明：默认使用项目根目录下的 Python 虚拟环境（`.venv`），所有命令均以项目根目录为当前工作目录执行。
 
 ---
 
@@ -72,7 +65,7 @@ wsl -d Ubuntu -- /home/gym1234567/miniforge3/envs/kd-raneh/bin/python -m pip ins
 ### 1. 使用合成数据快速测试
 
 ```bash
-wsl -d Ubuntu -- /home/gym1234567/miniforge3/envs/kd-raneh/bin/python /mnt/d/KD-RANEH/scripts/train.py --dataset synthetic --num_samples 64 --epochs 1 --batch_size 8 --num_workers 0 --device cuda
+python scripts/train.py --dataset synthetic --num_samples 64 --epochs 1 --batch_size 8 --num_workers 0 --device cuda
 ```
 
 以上命令已在当前环境实测通过（可完成 1 个 epoch 并保存 checkpoint）。
@@ -80,9 +73,9 @@ wsl -d Ubuntu -- /home/gym1234567/miniforge3/envs/kd-raneh/bin/python /mnt/d/KD-
 ### 2. 使用真实数据集
 
 ```bash
-wsl -d Ubuntu -- /home/gym1234567/miniforge3/envs/kd-raneh/bin/python /mnt/d/KD-RANEH/scripts/train.py \
+python scripts/train.py \
   --dataset mirflickr \
-  --data_root /mnt/d/KD-RANEH/data \
+  --data_root ./data \
   --epochs 100 \
   --batch_size 32 \
   --hash_dim 32 \
@@ -90,7 +83,7 @@ wsl -d Ubuntu -- /home/gym1234567/miniforge3/envs/kd-raneh/bin/python /mnt/d/KD-
   --device cuda
 ```
 
-如果你要跑 NUS-WIDE，可将 `--dataset mirflickr` 改为 `--dataset nuswide`，并保持 `--data_root /mnt/d/KD-RANEH/data`。
+如果你要跑 NUS-WIDE，可将 `--dataset mirflickr` 改为 `--dataset nuswide`，并保持 `--data_root ./data`。
 
 ### 3. 真实数据目录约定
 
@@ -212,6 +205,38 @@ data:
 - **NUS-WIDE**：大规模多标签图像数据集
 - **MIRFlickr-25K**：图像-文本配对数据集
 - **MS COCO**：目标检测和图像描述数据集
+
+---
+
+## Evaluation Protocol (Benchmark-Aligned)
+
+为保证与主流跨模态哈希论文可比，项目评测采用 benchmark 风格的统一口径。
+
+### 中文说明（可直接用于论文实验设置）
+
+1. **检索任务**：同时报告 image-to-text (i2t) 与 text-to-image (t2i) 两个方向。
+2. **二值码规则**：评测前将哈希输出统一离散为严格二值码 $\{-1, +1\}$。
+3. **距离定义**：使用汉明距离进行排序，采用标准公式
+  $$
+  d_H(\mathbf{b}_q, \mathbf{b}_r) = \frac{1}{2}\left(Q - \mathbf{b}_q^\top \mathbf{b}_r\right),\quad \mathbf{b}_q,\mathbf{b}_r\in\{-1,+1\}^Q
+  $$
+4. **相关性定义**：多标签场景下，若查询与候选共享至少一个标签，则记为相关。
+5. **指标**：报告 MAP、Precision@K、Recall@K（默认 $K\in\{5,10,20\}$），并给出 i2t/t2i 两方向及其平均值。
+6. **无标签场景**：无标签数据不计算标准 MAP/Precision/Recall（记为 NaN），仅报告 `pair_hit@K` 作为诊断指标，不与有标签 MAP 对比。
+
+### English Template (for paper writing)
+
+We follow a benchmark-aligned evaluation protocol for cross-modal hashing retrieval.
+
+1. **Retrieval directions**: We report both image-to-text (i2t) and text-to-image (t2i) retrieval.
+2. **Binary code construction**: Hash outputs are binarized to strict $\{-1,+1\}$ codes before evaluation.
+3. **Ranking metric**: Candidates are ranked by Hamming distance,
+  $$
+  d_H(\mathbf{b}_q, \mathbf{b}_r)=\frac{1}{2}\left(Q-\mathbf{b}_q^\top\mathbf{b}_r\right).
+  $$
+4. **Relevance**: In the multi-label setting, a retrieved sample is considered relevant if it shares at least one label with the query.
+5. **Reported metrics**: We report MAP, Precision@K, and Recall@K (with $K\in\{5,10,20\}$ by default) for both directions, together with their averaged scores.
+6. **Unlabeled setting**: Standard MAP/Precision/Recall are undefined without relevance labels, so we report them as NaN and use `pair_hit@K` only as a diagnostic metric.
 
 ---
 

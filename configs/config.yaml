@@ -150,6 +150,8 @@ data:
 # ============================================
 
 evaluation:
+  # 评测后端：benchmark 表示使用 benchmark 风格脚本计算指标。
+  backend: "benchmark"
   # 需要记录的评估指标。
   metrics:
     - "map"
