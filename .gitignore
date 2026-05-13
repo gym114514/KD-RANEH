@@ -9,8 +9,7 @@ env/
 .env
 
 # Data and checkpoints (do not upload datasets or model weights)
-/data/
-data/
+data/*
 /checkpoints/
 checkpoints/
 *.pth
@@ -35,3 +34,7 @@ Thumbs.db
 build/
 dist/
 *.egg-info/
+
+!data/dataset.py
+
+data.tar.gz
