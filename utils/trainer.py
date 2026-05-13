@@ -266,14 +266,18 @@ class KD_RANEHTrainer:
 
             should_step = ((batch_idx + 1) % self.grad_accum_steps == 0) or ((batch_idx + 1) == len(train_loader))
             if should_step:
+                optimizer_stepped = True
                 if self.use_amp:
+                    prev_scale = self.scaler.get_scale()
                     self.scaler.step(optimizer)
                     self.scaler.update()
+                    # AMP 溢出时，scaler.step 可能会跳过 optimizer.step，此时不要推进 scheduler。
+                    optimizer_stepped = self.scaler.get_scale() >= prev_scale
                 else:
                     optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
 
-                if scheduler is not None and getattr(self, 'scheduler_per_step', False):
+                if optimizer_stepped and scheduler is not None and getattr(self, 'scheduler_per_step', False):
                     scheduler.step()
 
             # 更新指标
