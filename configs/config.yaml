@@ -18,8 +18,8 @@ model:
     grid_min: -1.0
     # 样条网格的最大边界。
     grid_max: 1.0
-    # 样条网格数量，越大表示函数分段越细。
-    num_grids: 32
+    # 样条网格数量，越大表示函数分段越细（与train.py默认一致）。
+    num_grids: 20
     # 样条阶数，3 表示二阶样条/三次平滑程度的配置。
     spline_order: 3
     # FastKAN 隐藏层宽度列表。
@@ -59,8 +59,8 @@ training:
     # 优化器类型，可选 adam / sgd / adamw。
     type: "adamw"
     # 学习率。
-    lr: 0.001
-    # 权重衰减。
+    lr: 0.0005
+    # 权重衰减（与train.py默认一致）。
     weight_decay: 1e-4
     # Adam/AdamW 的 beta 参数。
     betas: [0.9, 0.999]
@@ -78,13 +78,21 @@ training:
     # 蒸馏损失权重。
     distill: 1.0
     # 语义保持损失权重。
-    semantic: 0.5
+    semantic: 0.6
     # 对比学习损失权重。
-    contrast: 1.0
-    # 哈希量化损失权重。
-    hash: 0.1
+    contrast: 0.5
+    # 哈希量化损失权重（与train.py默认一致）。
+    hash: 0.25
+    # 哈希平衡损失权重，鼓励各bit更均匀地使用。
+    hash_balance: 0.1
+    # 哈希紧致损失权重，约束连续特征贴近二值码。
+    hash_compact: 0.05
+    # 重建损失权重。
+    recon: 0.05
+    # 联合哈希一致性损失权重。
+    joint: 0.05
     # 额外正则项权重。
-    regularization: 0.001
+    regularization: 0.0005
 
 # ============================================
 # Teacher Network Configuration
@@ -234,6 +242,14 @@ ablation:
 # ============================================
 
 datasets:
+  synthetic:
+    # 合成数据训练集样本数。
+    num_train: 1000
+    # 合成数据验证集样本数。
+    num_val: 100
+    # 类别数。
+    num_labels: 10
+
   nuswide:
     # 训练集样本数（配置参考）。
     num_train: 10000
@@ -246,11 +262,11 @@ datasets:
 
   mirflickr:
     # 训练集样本数（配置参考）。
-    num_train: 15000
+    num_train: 10000
     # 验证集样本数（配置参考）。
-    num_val: 1500
+    num_val: 1000
     # 测试集样本数（配置参考）。
-    num_test: 5000
+    num_test: 1000
     # 类别数。
     num_labels: 24
 

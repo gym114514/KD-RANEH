@@ -8,12 +8,12 @@ KD-RANEH: Knowledge Distillation enhanced Radial Adaptive Node Embedding Hashing
 __version__ = "1.0.0"
 __author__ = "KD-RANEH Research Team"
 
-from .fastkan import FastKAN, FastKANLayer
-from .teacher import TeacherNetwork
-from .student import StudentNetwork
-from .losses import KDRAneHLoss
-from .dataset import CrossModalDataset
-from .trainer import Trainer
+from .models.fastkan import FastKAN, FastKANLayer
+from .models.teacher import TeacherNetwork
+from .models.student import StudentNetwork
+from .models.losses import KDRAneHLoss
+from .data.dataset import CrossModalDataset
+from .utils.trainer import KD_RANEHTrainer as Trainer
 
 __all__ = [
     "FastKAN",

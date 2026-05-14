@@ -9,6 +9,7 @@ import argparse
 import os
 import sys
 import shutil
+import random
 from pathlib import Path
 
 import yaml
@@ -120,9 +121,14 @@ def parse_args():
 
     # 损失权重
     parser.add_argument('--distill_weight', type=float, default=1.0, help='蒸馏损失权重')
-    parser.add_argument('--semantic_weight', type=float, default=0.5, help='语义保持权重')
-    parser.add_argument('--contrast_weight', type=float, default=1.0, help='对比损失权重')
+    parser.add_argument('--semantic_weight', type=float, default=0.6, help='语义保持权重')
+    parser.add_argument('--contrast_weight', type=float, default=0.5, help='对比损失权重')
     parser.add_argument('--hash_weight', type=float, default=0.25, help='哈希损失权重')
+    parser.add_argument('--hash_balance_weight', type=float, default=0.1, help='哈希平衡损失权重')
+    parser.add_argument('--hash_compact_weight', type=float, default=0.05, help='哈希紧致损失权重')
+    parser.add_argument('--recon_weight', type=float, default=0.05, help='重建损失权重')
+    parser.add_argument('--joint_weight', type=float, default=0.05, help='联合哈希一致性损失权重')
+    parser.add_argument('--reg_weight', type=float, default=0.0005, help='正则项损失权重')
 
     # 数据参数
     parser.add_argument('--dataset', type=str, default='synthetic', choices=['synthetic', 'nuswide', 'mirflickr', 'mscoco'], help='数据集名称')
@@ -144,7 +150,9 @@ def parse_args():
     parser.add_argument('--seed', type=int, default=42, help='随机种子')
     parser.add_argument('--label_mode', type=str, choices=['full', 'weak', 'unlabeled'], default='full', help='标签模式：full/weak/unlabeled')
     parser.add_argument('--weak_label_ratio', type=float, default=0.3, help='弱标签保留比例')
-    parser.add_argument('--amp', action='store_true', help='启用混合精度训练（仅 CUDA 生效）')
+    amp_group = parser.add_mutually_exclusive_group()
+    amp_group.add_argument('--amp', dest='amp', action='store_true', help='启用混合精度训练（仅 CUDA 生效）')
+    amp_group.add_argument('--no_amp', dest='amp', action='store_false', help='显式关闭混合精度训练')
     parser.add_argument('--grad_accum_steps', type=int, default=1, help='梯度累计步数（>=1）')
 
     # 保存
@@ -188,6 +196,11 @@ def parse_args():
         semantic_weight=_get_nested(config, 'training', 'loss_weights', 'semantic', default=parser.get_default('semantic_weight')),
         contrast_weight=_get_nested(config, 'training', 'loss_weights', 'contrast', default=parser.get_default('contrast_weight')),
         hash_weight=_get_nested(config, 'training', 'loss_weights', 'hash', default=parser.get_default('hash_weight')),
+        hash_balance_weight=_get_nested(config, 'training', 'loss_weights', 'hash_balance', default=parser.get_default('hash_balance_weight')),
+        hash_compact_weight=_get_nested(config, 'training', 'loss_weights', 'hash_compact', default=parser.get_default('hash_compact_weight')),
+        recon_weight=_get_nested(config, 'training', 'loss_weights', 'recon', default=parser.get_default('recon_weight')),
+        joint_weight=_get_nested(config, 'training', 'loss_weights', 'joint', default=parser.get_default('joint_weight')),
+        reg_weight=_get_nested(config, 'training', 'loss_weights', 'regularization', default=parser.get_default('reg_weight')),
         dataset=_get_nested(config, 'data', 'name', default=parser.get_default('dataset')),
         data_root=_get_nested(config, 'data', 'data_root', default=parser.get_default('data_root')),
         image_size=_get_nested(config, 'data', 'image', 'size', default=parser.get_default('image_size')),
@@ -242,10 +255,11 @@ def create_models(args):
     Returns:
         教师网络、学生网络、损失函数
     """
+    # Only use CLIP for real datasets (not synthetic or precomputed features)
     use_clip_teacher = args.use_clip and not (args.dataset == 'synthetic' or args.use_precomputed_features)
 
     if args.use_clip and not use_clip_teacher:
-        print("CLIP teacher is incompatible with synthetic/precomputed image features, using CLIPSimulator")
+        print(f"CLIP teacher requires real dataset (not synthetic/precomputed), using CLIPSimulator")
 
     # 教师网络
     if use_clip_teacher:
@@ -281,7 +295,7 @@ def create_models(args):
                 freeze=False
             )
     else:
-        # 使用模拟的CLIP
+        # For synthetic data or when CLIP is not requested, always use CLIPSimulator
         clip_simulator = CLIPSimulator(embed_dim=args.embed_dim)
         teacher = TeacherNetwork(
             clip_model=clip_simulator,
@@ -289,6 +303,8 @@ def create_models(args):
             hash_dim=args.hash_dim,
             freeze=False
         )
+        if args.dataset == 'synthetic':
+            print("Using CLIPSimulator for synthetic dataset")
 
     # 学生网络
     student = StudentNetwork(
@@ -310,13 +326,15 @@ def create_models(args):
     criterion = KDRAneHLoss(
         distill_temperature=0.07,
         distill_alpha=0.7,
-        hash_balance_weight=0.05,
-        hash_compact_weight=0.05,
-        reg_weight=0.001,
+        hash_balance_weight=args.hash_balance_weight,
+        hash_compact_weight=args.hash_compact_weight,
+        reg_weight=args.reg_weight,
         distill_weight=args.distill_weight,
         semantic_weight=args.semantic_weight,
         contrast_weight=args.contrast_weight,
-        hash_weight=args.hash_weight
+        hash_weight=args.hash_weight,
+        recon_weight=args.recon_weight,
+        joint_weight=args.joint_weight,
     )
 
     # 预训练特征提取器（可选）
@@ -334,12 +352,13 @@ def create_models(args):
     return teacher, student, criterion, feature_extractor
 
 
-def create_dataloaders(args):
+def create_dataloaders(args, config):
     """
     创建数据加载器
 
     Args:
         args: 命令行参数
+        config: YAML 配置字典
 
     Returns:
         训练和验证数据加载器
@@ -374,12 +393,39 @@ def create_dataloaders(args):
         )
 
         if len(train_dataset) == 0 or len(val_dataset) == 0:
-            print(f"Warning: real dataset '{args.dataset}' not found or empty, falling back to synthetic data")
-            use_real_data = False
+            raise RuntimeError(
+                f"Real dataset '{args.dataset}' not found or empty at '{args.data_root}'. "
+                f"Check data path and annotations files. To use synthetic data, use --dataset synthetic."
+            )
+        
+        # Apply config-based subsampling for real datasets
+        cfg_num_train = _get_nested(config, 'datasets', args.dataset, 'num_train', default=None)
+        cfg_num_val = _get_nested(config, 'datasets', args.dataset, 'num_val', default=None)
+        
+        if cfg_num_train is not None:
+            n = min(len(train_dataset), int(cfg_num_train))
+            indices = random.sample(range(len(train_dataset)), n)
+            train_dataset = torch.utils.data.Subset(train_dataset, indices)
+            print(f"Subsampled train dataset to {n} samples via config")
+        
+        if cfg_num_val is not None:
+            n = min(len(val_dataset), int(cfg_num_val))
+            indices = random.sample(range(len(val_dataset)), n)
+            val_dataset = torch.utils.data.Subset(val_dataset, indices)
+            print(f"Subsampled val dataset to {n} samples via config")
 
-    if not use_real_data:
+    else:
+        # Use synthetic data only when explicitly requested
+        cfg_num_train = _get_nested(config, 'datasets', 'synthetic', 'num_train', default=None)
+        cfg_num_val = _get_nested(config, 'datasets', 'synthetic', 'num_val', default=None)
+        
+        num_train = int(cfg_num_train) if cfg_num_train is not None else args.num_samples
+        num_val = int(cfg_num_val) if cfg_num_val is not None else max(1, args.num_samples // 10)
+        
+        print(f"Using synthetic dataset: {num_train} train, {num_val} val samples")
+        
         train_dataset = SyntheticCrossModalDataset(
-            num_samples=args.num_samples,
+            num_samples=num_train,
             image_dim=args.image_dim,
             text_dim=args.text_dim,
             num_labels=args.num_labels,
@@ -388,7 +434,7 @@ def create_dataloaders(args):
         )
 
         val_dataset = SyntheticCrossModalDataset(
-            num_samples=max(1, args.num_samples // 10),
+            num_samples=num_val,
             image_dim=args.image_dim,
             text_dim=args.text_dim,
             num_labels=args.num_labels,
@@ -464,7 +510,7 @@ def main():
 
     # 创建数据加载器
     print("\nCreating dataloaders...")
-    train_loader, val_loader = create_dataloaders(args)
+    train_loader, val_loader = create_dataloaders(args, config)
     print(f"Train samples: {len(train_loader.dataset)}")
     print(f"Val samples: {len(val_loader.dataset)}")
 

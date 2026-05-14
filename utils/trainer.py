@@ -255,6 +255,129 @@ class KD_RANEHTrainer:
                     label_mask=label_mask
                 )
 
+                # ---- Diagnostic NaN/Inf checks ----
+                def _has_nan_inf(x):
+                    try:
+                        return torch.isnan(x).any().item() or torch.isinf(x).any().item()
+                    except Exception:
+                        return False
+
+                nan_found = False
+                # Check total and components
+                for k, v in losses.items():
+                    try:
+                        if isinstance(v, torch.Tensor):
+                            if _has_nan_inf(v):
+                                nan_found = True
+                        else:
+                            # numeric python float
+                            if v is None:
+                                continue
+                            if np.isnan(v) or np.isinf(v):
+                                nan_found = True
+                    except Exception:
+                        continue
+
+                # Check key model tensors for diagnostics
+                def _safe_stats(tensor):
+                    try:
+                        t = tensor.detach().cpu()
+                        return {
+                            'min': float(t.min().item()),
+                            'max': float(t.max().item()),
+                            'mean': float(t.mean().item()),
+                            'abs_max': float(t.abs().max().item())
+                        }
+                    except Exception:
+                        return None
+
+                if nan_found:
+                    info = {
+                        'epoch': int(self.current_epoch),
+                        'batch_idx': int(batch_idx),
+                        'losses': {k: (float(v.item()) if isinstance(v, torch.Tensor) else float(v) if v is not None else None) for k, v in losses.items()},
+                    }
+
+                    # collect tensor stats
+                    info['student_image_logits'] = _safe_stats(student_output.get('image_hash_logits', None))
+                    info['student_text_logits'] = _safe_stats(student_output.get('text_hash_logits', None))
+                    info['student_image_feats'] = _safe_stats(student_output.get('image_features', None))
+                    info['student_text_feats'] = _safe_stats(student_output.get('text_features', None))
+                    info['teacher_image_feats'] = _safe_stats(teacher_output.get('image_features', None))
+                    info['teacher_text_feats'] = _safe_stats(teacher_output.get('text_features', None))
+
+                    # try to compute similarity matrix stats
+                    try:
+                        if 'similarity_matrix' in teacher_output and teacher_output['similarity_matrix'] is not None:
+                            info['teacher_similarity'] = _safe_stats(teacher_output['similarity_matrix'])
+                    except Exception:
+                        pass
+
+                    # collect parameter stats for student hash layers to detect NaNs in weights
+                    def _param_stats(module: Optional[nn.Module]):
+                        if module is None:
+                            return None
+                        try:
+                            stats = {}
+                            if hasattr(module, 'weight') and isinstance(module.weight, torch.Tensor):
+                                w = module.weight.detach().cpu()
+                                stats['weight'] = {
+                                    'min': float(w.min().item()),
+                                    'max': float(w.max().item()),
+                                    'mean': float(w.mean().item()),
+                                    'abs_max': float(w.abs().max().item())
+                                }
+                            if hasattr(module, 'bias') and isinstance(module.bias, torch.Tensor) and module.bias is not None:
+                                b = module.bias.detach().cpu()
+                                stats['bias'] = {
+                                    'min': float(b.min().item()),
+                                    'max': float(b.max().item()),
+                                    'mean': float(b.mean().item()),
+                                    'abs_max': float(b.abs().max().item())
+                                }
+                            return stats
+                        except Exception:
+                            return None
+
+                    try:
+                        info['param_student_image_hash_layer'] = _param_stats(getattr(self.student, 'image_hash_layer', None))
+                        info['param_student_text_hash_layer'] = _param_stats(getattr(self.student, 'text_hash_layer', None))
+                    except Exception:
+                        pass
+
+                    # write json summary and dump relevant tensors (CPU) for offline inspection
+                    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+                    dump_name = os.path.join(self.log_dir, f'nan_debug_epoch{self.current_epoch}_batch{batch_idx}_{ts}.json')
+                    try:
+                        with open(dump_name, 'w', encoding='utf-8') as f:
+                            json.dump(info, f, ensure_ascii=False, indent=2)
+                        # save tensors for detailed analysis
+                        tensor_dump = {}
+                        for key in ['image_hash_logits', 'text_hash_logits', 'image_features', 'text_features']:
+                            t = student_output.get(key)
+                            if isinstance(t, torch.Tensor):
+                                try:
+                                    tensor_dump[f'student_{key}'] = t.detach().cpu()
+                                except Exception:
+                                    pass
+                        # teacher tensors
+                        for key in ['image_features', 'text_features', 'similarity_matrix']:
+                            t = teacher_output.get(key)
+                            if isinstance(t, torch.Tensor):
+                                try:
+                                    tensor_dump[f'teacher_{key}'] = t.detach().cpu()
+                                except Exception:
+                                    pass
+
+                        if tensor_dump:
+                            torch.save(tensor_dump, os.path.join(self.log_dir, f'nan_tensors_epoch{self.current_epoch}_batch{batch_idx}_{ts}.pt'))
+                    except Exception as e:
+                        print(f"Failed to write nan debug dump: {e}")
+
+                    print("NaN/Inf detected in losses — debug dump written to", self.log_dir)
+                    raise RuntimeError(f"NaN/Inf detected in losses at epoch {self.current_epoch} batch {batch_idx}. See debug dump in {self.log_dir}")
+                # ---- end diagnostic checks ----
+
             # 反向传播（梯度累计）
             total_loss = losses['total']
             loss_for_backward = total_loss / self.grad_accum_steps
@@ -360,6 +483,45 @@ class KD_RANEHTrainer:
         # 拼接所有批次
         image_hash = torch.cat(all_image_hash, dim=0)
         text_hash = torch.cat(all_text_hash, dim=0)
+        # --- Evaluation diagnostics: save simple stats to logs to inspect stability ---
+        try:
+            diag = {}
+            diag['epoch'] = int(self.current_epoch)
+            diag['num_samples'] = int(image_hash.shape[0])
+            # stats per-dimension
+            diag['image_hash_mean'] = image_hash.float().mean().item()
+            diag['text_hash_mean'] = text_hash.float().mean().item()
+            diag['image_hash_absmax'] = image_hash.float().abs().max().item()
+            diag['text_hash_absmax'] = text_hash.float().abs().max().item()
+            diag['unique_image_codes'] = int(torch.unique(image_hash, dim=0).shape[0])
+            diag['unique_text_codes'] = int(torch.unique(text_hash, dim=0).shape[0])
+            # fraction of identical paired codes (image_i == text_i)
+            try:
+                paired_eq = (image_hash == text_hash).all(dim=1).float().mean().item()
+            except Exception:
+                paired_eq = None
+            diag['paired_identical_fraction'] = paired_eq
+            # sample few codes
+            sample_n = min(5, image_hash.shape[0])
+            diag['sample_image_codes'] = (image_hash[:sample_n].cpu().numpy().tolist())
+            diag['sample_text_codes'] = (text_hash[:sample_n].cpu().numpy().tolist())
+            # also capture raw logits statistics for the first evaluation batch if available
+            try:
+                first_image_logits = all_image_hash[0].float()
+                first_text_logits = all_text_hash[0].float()
+                diag['first_batch_image_hash_mean'] = float(first_image_logits.mean().item())
+                diag['first_batch_image_hash_std'] = float(first_image_logits.std(unbiased=False).item())
+                diag['first_batch_text_hash_mean'] = float(first_text_logits.mean().item())
+                diag['first_batch_text_hash_std'] = float(first_text_logits.std(unbiased=False).item())
+            except Exception:
+                pass
+            diag_path = os.path.join(self.log_dir, f'eval_debug_epoch{self.current_epoch}_{datetime.now().strftime("%Y%m%d_%H%M%S")}.json')
+            with open(diag_path, 'w', encoding='utf-8') as df:
+                json.dump(diag, df, ensure_ascii=False, indent=2)
+            print(f"Wrote eval diagnostics to {diag_path}")
+        except Exception as e:
+            print(f"Failed to write eval diagnostics: {e}")
+        # --- end diagnostics ---
         if all_image_labels:
             image_labels = torch.cat(all_image_labels, dim=0)
             text_labels = torch.cat(all_text_labels, dim=0)
@@ -408,157 +570,6 @@ class KD_RANEHTrainer:
             text_labels=text_labels,
             k_values=self.eval_k_values,
         )
-
-    def _compute_pair_retrieval_metrics(self, image_hash: torch.Tensor, text_hash: torch.Tensor) -> Dict[str, float]:
-        metrics: Dict[str, float] = {}
-        image_hash = self._to_binary_hash(image_hash)
-        text_hash = self._to_binary_hash(text_hash)
-        hamming_i2t = self._compute_hamming_distance(image_hash, text_hash)
-        hamming_t2i = self._compute_hamming_distance(text_hash, image_hash)
-        num_queries = hamming_i2t.shape[0]
-        targets = torch.arange(num_queries, device=hamming_i2t.device)
-
-        def pair_hit_at_k(distances: torch.Tensor, k: int) -> float:
-            top_k = min(k, distances.shape[1])
-            ranked = torch.argsort(distances, dim=1)[:, :top_k]
-            hits = (ranked == targets.unsqueeze(1)).any(dim=1).float()
-            return float(hits.mean().item())
-
-        # 无标签情况下，标准 MAP 不可定义。
-        metrics['map_i2t'] = float('nan')
-        metrics['map_t2i'] = float('nan')
-        metrics['map'] = float('nan')
-        for k in [5, 10, 20]:
-            hit_i2t = pair_hit_at_k(hamming_i2t, k)
-            hit_t2i = pair_hit_at_k(hamming_t2i, k)
-            # 保留配对命中率做无标签诊断，不等同于标准 Precision/Recall。
-            metrics[f'pair_hit_i2t@{k}'] = hit_i2t
-            metrics[f'pair_hit_t2i@{k}'] = hit_t2i
-            metrics[f'pair_hit@{k}'] = float((hit_i2t + hit_t2i) / 2.0)
-
-            metrics[f'precision_i2t@{k}'] = float('nan')
-            metrics[f'recall_i2t@{k}'] = float('nan')
-            metrics[f'precision_t2i@{k}'] = float('nan')
-            metrics[f'recall_t2i@{k}'] = float('nan')
-            metrics[f'precision@{k}'] = float('nan')
-            metrics[f'recall@{k}'] = float('nan')
-
-        return metrics
-
-    def _to_binary_hash(self, hash_codes: torch.Tensor) -> torch.Tensor:
-        """Convert hash codes to strict {-1, +1} binary form for standard Hamming evaluation."""
-        hash_codes = hash_codes.float()
-        return torch.where(hash_codes >= 0, torch.ones_like(hash_codes), -torch.ones_like(hash_codes))
-
-    def _compute_hamming_distance(
-        self,
-        hash1: torch.Tensor,
-        hash2: torch.Tensor
-    ) -> torch.Tensor:
-        """计算汉明距离矩阵"""
-        # 返回形状 (num_queries, num_candidates)
-        # 对严格二值码 {-1, +1} 使用标准公式：d_H = 0.5 * (q - b1·b2)
-        bit_dim = hash1.shape[-1]
-        dot = torch.matmul(hash1, hash2.t())
-        return 0.5 * (bit_dim - dot)
-
-    def _compute_map(
-        self,
-        hamming_dist: torch.Tensor,
-        image_labels: torch.Tensor,
-        text_labels: torch.Tensor
-    ) -> float:
-        """
-        计算平均精度均值(MAP)
-
-        Args:
-            hamming_dist: 汉明距离矩阵
-            image_labels: 图像标签
-            text_labels: 文本标签
-
-        Returns:
-            MAP值
-        """
-        num_queries = hamming_dist.shape[0]
-        num_candidates = hamming_dist.shape[1]
-        aps = []
-
-        for i in range(num_queries):
-            # 排序候选（按汉明距离升序）
-            sorted_indices = torch.argsort(hamming_dist[i])
-
-            # 查询与所有候选的相关性（共享至少一个标签即为相关）
-            true_relevant = (image_labels[i] @ text_labels.t()) > 0
-            true_relevant = true_relevant.float()
-
-            num_relevant = int(true_relevant.sum().item())
-            if num_relevant == 0:
-                continue
-
-            sorted_relevant = true_relevant[sorted_indices]
-
-            # 计算每个排序位置的精确度
-            cumsum = torch.cumsum(sorted_relevant, dim=0)
-            positions = torch.arange(1, num_candidates + 1, dtype=cumsum.dtype, device=cumsum.device)
-            precision = cumsum / positions
-
-            # 仅在相关项位置收集精度并求平均得到 AP
-            precision_at_relevant = precision * sorted_relevant
-            ap = precision_at_relevant.sum() / num_relevant
-            aps.append(ap.item())
-
-        return float(np.mean(aps)) if aps else 0.0
-
-    def _compute_precision_at_k(
-        self,
-        hamming_dist: torch.Tensor,
-        image_labels: torch.Tensor,
-        text_labels: torch.Tensor,
-        k: int
-    ) -> float:
-        """计算Top-K精确度"""
-        num_queries = hamming_dist.shape[0]
-        num_candidates = hamming_dist.shape[1]
-        top_k = min(k, num_candidates)
-        precisions = []
-
-        for i in range(num_queries):
-            sorted_indices = torch.argsort(hamming_dist[i])[:top_k]
-
-            # 以查询标签与前-k 候选进行匹配
-            true_relevant = (image_labels[i] @ text_labels[sorted_indices].t()) > 0
-            prec = float(true_relevant.float().sum().item()) / float(top_k)
-            precisions.append(prec)
-
-        return float(np.mean(precisions)) if precisions else 0.0
-
-    def _compute_recall_at_k(
-        self,
-        hamming_dist: torch.Tensor,
-        image_labels: torch.Tensor,
-        text_labels: torch.Tensor,
-        k: int
-    ) -> float:
-        """计算Top-K召回率"""
-        num_queries = hamming_dist.shape[0]
-        num_candidates = hamming_dist.shape[1]
-        top_k = min(k, num_candidates)
-        recalls = []
-
-        for i in range(num_queries):
-            sorted_indices = torch.argsort(hamming_dist[i])[:top_k]
-
-            # 检索到的相关样本数量
-            retrieved_relevant = (image_labels[i] @ text_labels[sorted_indices].t()) > 0
-            retrieved_count = float(retrieved_relevant.float().sum().item())
-
-            # 所有相关样本数量
-            total_relevant = float((image_labels[i] @ text_labels.t() > 0).float().sum().item())
-
-            if total_relevant > 0:
-                recalls.append(retrieved_count / total_relevant)
-
-        return float(np.mean(recalls)) if recalls else 0.0
 
     def save_checkpoint(
         self,
